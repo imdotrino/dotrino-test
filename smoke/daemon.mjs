@@ -138,8 +138,9 @@ scenario('the extension links to the daemon', async () => {
   const popup = await openPopup()
   state.popup = popup
 
-  await popup.locator('[data-testid="profile-add"]').click()
-  await popup.locator('[data-testid="add-linked"]').click()
+  // Adoptar un perfil vive en la página del perfil (`profile.html#adopt`), a la que lleva el
+  // menú del topbar; el `+` del popup ya no existe.
+  await popup.goto(`chrome-extension://${extId}/src/profile.html#adopt`)
   await popup.locator('[data-testid="invite"]').fill(b64url(qr))
   await popup.locator('[data-testid="pair"]').click()
 
@@ -162,13 +163,26 @@ scenario('the extension links to the daemon', async () => {
   const ext = (acta.members || []).find((m) => (m.label || '').includes('extension'))
   assert.ok(ext, 'the extension is in the record')
   state.extPub = ext.pub
+
+  // SIN EL PERMISO, LA BÓVEDA DICE QUE NO — no se calla (2026-12-04, perfil Crifa). El
+  // mostrador está en pie aunque ningún aparato tenga `passwords`: antes no se levantaba,
+  // la petición se quedaba sin respuesta y la extensión se colgaba en «Sincronizando…».
+  await waitForLog('passwords: no device may ask yet')
+  // El mostrador relee el acta cada 5 s: recién enrolada, la extensión todavía no tiene su
+  // llave de cifrado en la copia del mostrador y este no puede contestarle sellado
+  // (`no-encpub`). Pendiente en dotrino-vault: releer el acta cuando falta la llave.
+  await popup.waitForTimeout(6000)
+  const t0 = Date.now()
+  const before = await ask(popup, 'find', { url: 'https://banco.example/' })
+  assert.equal(before?.error?.code, 'denied', 'without the permission the vault says no: ' + JSON.stringify(before))
+  assert.ok(Date.now() - t0 < 15_000, `and says it at once (${Date.now() - t0} ms), not after a timeout`)
+
   const caps = await grantPermission(ext.pub, 'passwords')
   assert.ok(caps.includes('passwords'), 'with the passwords permission: ' + caps.join(' '))
 
-  // Y el daemon abre su mostrador al releer el acta: hasta entonces no hay a quién
-  // responder, y una petición se quedaría sin contestar.
+  // El permiso surte efecto al releer el acta (cada 5 s), sin reiniciar nada.
   await waitForLog('passwords: serving')
-  assert.ok(true, 'the daemon opens its password counter')
+  assert.ok(true, 'the daemon serves the extension once it has the permission')
 })
 
 scenario('save and read public data: without asking anyone', async () => {
@@ -332,8 +346,7 @@ scenario('the EXTENSION itself can be the approving device', async () => {
   await popup2.waitForTimeout(1500)
 
   const qr = await vault.pair({ label: 'second' })
-  await popup2.locator('[data-testid="profile-add"]').click()
-  await popup2.locator('[data-testid="add-linked"]').click()
+  await popup2.goto(`chrome-extension://${extId2}/src/profile.html#adopt`)
   await popup2.locator('[data-testid="invite"]').fill(b64url(qr))
   await popup2.locator('[data-testid="pair"]').click()
   await popup2.waitForSelector('[data-testid="pair-code"]', { timeout: 40000 })

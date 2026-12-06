@@ -132,11 +132,20 @@ export async function startVault ({ proxyUrl, name = 'vault', log = () => {}, di
   const readJson = (f) => { try { return JSON.parse(channel.decrypt(fs.readFileSync(f, 'utf8'))) } catch { return null } }
   const until = Date.now() + 20000
   let state = null
+  let asked = false
   while (Date.now() < until) {
     state = readJson(stateFile)
     // Sobre un directorio que ya tenía datos (una copia restaurada), el `state.json` que hay
     // es el de la bóveda ANTERIOR: solo vale el que escribió esta, que arranca después.
-    if (state?.iss && Date.parse(state.startedAt || 0) >= launchedAt - 2000) break
+    const fresh = state && Date.parse(state.startedAt || 0) >= launchedAt - 2000
+    if (state?.iss && fresh) break
+    // DESDE vaultd 0.198.0 UNA BÓVEDA NUEVA NACE SIN CUENTAS (la primera pantalla elige crear o
+    // unirse): sin perfil no hay `iss`. Se le pide uno, como `dotrino-vault profile add`.
+    if (fresh && !state.iss && !asked && child.exitCode == null) {
+      asked = true
+      fs.writeFileSync(path.join(dir, 'profile-request.json'), channel.encrypt(JSON.stringify({ op: 'add', name: 'smoke' })), { mode: 0o600 })
+      process.kill(child.pid, 'SIGUSR2')
+    }
     if (child.exitCode != null) break
     state = null
     await sleep(200)

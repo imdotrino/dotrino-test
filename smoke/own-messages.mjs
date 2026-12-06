@@ -127,6 +127,40 @@ scenario('the PC sends the phone a preview with a file (dotrino-terminal send)',
   assert.deepEqual(Buffer.from(g.payload.file.data), CLIP, 'and whole')
 })
 
+// VARIOS VIDEOS A LA VEZ (dueño, 2026-12-06: el messenger de Android se atoraba cuando la terminal
+// le mandaba varios). Tres por la cola del proxio (≤ 8 MB, por pubkey) y tres en vivo (> 8 MB,
+// por token), los tres de cada tanda a la vez. Cada uno tiene que llegar entero, y la llave del
+// teléfono se tiene que pedir UNA vez por video, no una por parte: en el teléfono esa llave
+// vive en la app Identidad y cada vez es una llamada entre apps.
+const video = (n, seed) => { const b = Buffer.alloc(n); for (let i = 0; i < n; i++) b[i] = ((i + seed) * 2654435761) >>> 24; return b }
+for (const [what, size] of [['queued in the proxy (6 MB each)', 6 * 1024 * 1024], ['live by token (12 MB each)', 12 * 1024 * 1024]]) {
+  scenario(`the PC sends the phone three videos at once, ${what}`, async () => {
+    const dir = tmpDir('own-videos')
+    const files = [0, 1, 2].map((i) => {
+      const data = video(size + i * 1000, i + size)
+      const file = path.join(dir, `video-${i}.mp4`)
+      fs.writeFileSync(file, data)
+      return { file, data }
+    })
+    const decrypt = phone.id.decrypt.bind(phone.id)
+    let opens = 0
+    phone.id.decrypt = (...a) => { opens++; return decrypt(...a) }
+    try {
+      const t0 = Date.now()
+      const sent = await Promise.all(files.map((f) => ask({ type: 'own-send', text: '', path: f.file }, 'own-sent', 120000)))
+      for (const r of sent) assert.equal(r.type, 'own-sent', JSON.stringify(r))
+      await waitFor(() => sent.every((r) => phone.got.some((g) => g.payload.mid === r.id)), { what: 'the three videos on the phone', timeoutMs: 90000 })
+      log(`[videos] ${what}: ${Date.now() - t0} ms, ${opens} key opens`)
+      sent.forEach((r, i) => {
+        const g = phone.got.find((x) => x.payload.mid === r.id)
+        assert.equal(g.payload.file.mime, 'video/mp4')
+        assert.ok(Buffer.from(g.payload.file.data).equals(files[i].data), `video ${i} arrives whole`)
+      })
+      assert.equal(opens, 3, 'one key open per video, not one per part')
+    } finally { phone.id.decrypt = decrypt }
+  })
+}
+
 scenario('the phone acknowledges it and the PC sees the receipt', async () => {
   await phone.friends.sendOwn(pc.pub, { type: 'DM_ACK', id: sentId }, { quiet: true })
   await waitFor(async () => (await ask({ type: 'own-acked', id: sentId }, 'own-acked')).by.includes(phone.id.me.publickey), { what: 'the receipt on the PC', timeoutMs: 15000 })

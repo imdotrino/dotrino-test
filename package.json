@@ -30,6 +30,7 @@
     "smoke:update": "node smoke/update.mjs",
     "smoke:chip-key": "node smoke/chip-key.mjs",
     "smoke:browser-approver": "node smoke/browser-approver.mjs",
+    "smoke:profile-transport": "node smoke/profile-transport.mjs",
     "smoke:tab-vault": "node smoke/tab-vault.mjs",
     "smoke:tab-vault-backup": "node smoke/tab-vault-backup.mjs",
     "smoke:terminal-panel": "node smoke/terminal-panel.mjs",

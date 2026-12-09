@@ -24,6 +24,7 @@
     "smoke:replica": "node smoke/replica.mjs",
     "smoke:direct": "node smoke/direct.mjs",
     "smoke:lan-signals": "node smoke/lan-signals.mjs",
+    "smoke:lan-pairing": "node smoke/lan-pairing.mjs",
     "smoke:content-key": "node smoke/content-key.mjs",
     "smoke:remote-unlock": "node smoke/remote-unlock.mjs",
     "smoke:sealed-strangers": "node smoke/sealed-strangers.mjs",

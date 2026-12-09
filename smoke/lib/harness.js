@@ -101,7 +101,7 @@ export async function startVault ({ proxyUrl, name = 'vault', log = () => {}, di
       // (`dotrino-vault/lib/src/kek.js`, `assertSameMachine`). `docker run` reenvía las
       // señales, así que SIGUSR1/SIGUSR2 al proceso del CLI llegan a la bóveda.
       container = `smoke-${name}-${Date.now().toString(36)}`
-      child = track(spawn('docker', ['run', '--rm', '--name', container, '--network', 'host',
+      child = track(spawn('docker', ['run', '--rm', '--name', container, '--network', docker.network || 'host',
         '--user', `${process.getuid()}:${process.getgid()}`,
         '-v', `${ROOT}:/eco:ro`, '-v', `${dir}:/data`, '-v', `${docker.machineId}:/etc/machine-id:ro`,
         // Las dos rutas que lee la bóveda (`atrest.js`), como en un Debian con dbus: así el

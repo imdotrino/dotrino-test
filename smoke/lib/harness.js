@@ -324,6 +324,12 @@ export async function startVault ({ proxyUrl, name = 'vault', log = () => {}, di
       signal('SIGUSR2')
       await sleep(600)
     },
+    /** `dotrino-vault secret rm <ns> <CLAVE>`. */
+    async rmSecret (ns, key) {
+      writeReq('secret-request.json', { op: 'rm', ns, key })
+      signal('SIGUSR2')
+      await sleep(600)
+    },
     /**
      * ¿ESTE APARATO SE LLEVA LAS CLAVES PRIVADAS SOLO? Es el permiso `unattended` del acta.
      *

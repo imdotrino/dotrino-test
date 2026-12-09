@@ -31,6 +31,9 @@ npm run smoke:tui
 npm run smoke:ui
 npm run smoke:sealed-strangers         # dos desconocidos se sellan (llave averiguada, no emparejada)
 npm run smoke:messenger-ladder  # messenger (PWA en Chromium) ↔ terminal, escalón por escalón: directo, TURN, proxio+buzón, sin conexión
+                                  # y archivos grandes por cada transporte del perfil: TURN TCP/TLS, Cloudflare, S3, túnel, nada.
+                                  # SMOKE_TERMINAL_AGENT=<carpeta> prueba otro agente (p. ej. una copia limpia de lo publicado)
+npm run smoke:lan-signals       # dos aparatos del acta negocian WebRTC por UDP en la red local, sin proxio; un extraño no ve nada
 npm run smoke:native-app      # la app Dotrino (emulador Android + simulador iOS en la Mac) se enrola y aprueba
 ```
 

@@ -40,7 +40,8 @@ import { waitFor, sleep } from './lib/wait.js'
 
 const VERBOSE = process.argv.includes('--verbose')
 const ONLY = (process.argv.find((a) => a.startsWith('--only=')) || '').slice(7).split(',').filter(Boolean)
-const log = (m) => { if (VERBOSE) console.log(m) }
+const T0 = Date.now()
+const log = (m) => { if (VERBOSE) console.log(`${((Date.now() - T0) / 1000).toFixed(1).padStart(7)} ${m}`) }
 const IMAGE = 'dotrino-smoke-net:1'
 const PC_LABEL = 'PC de casa'
 const PHONE_LABEL = 'Teléfono'
@@ -51,13 +52,18 @@ const CONSOLE_DIST = path.join(ROOT, 'dotrino-vault/web/dist')
 const IFRAME = path.join(ROOT, 'dotrino-identity/vault')
 const STORE_PAGE = path.join(ROOT, 'dotrino-store/store')
 const MESSENGER = path.join(ROOT, 'dotrino-messenger')
-const AGENT = '/eco/dotrino-terminal/agent'
+// SMOKE_TERMINAL_AGENT=<carpeta>: probar otro agente (p. ej. una copia limpia de lo publicado)
+// en vez del árbol de trabajo, que puede tener cambios de otra tarea a medio hacer.
+const AGENT_DIR = process.env.SMOKE_TERMINAL_AGENT ? path.resolve(process.env.SMOKE_TERMINAL_AGENT) : null
+const AGENT = AGENT_DIR ? '/agent' : '/eco/dotrino-terminal/agent'
 
 let hostIp = null
 let proxy = null
 let vault = null
 let turn = null
 let mailbox = null
+let cf = null
+let s3 = null
 let web = {}
 let browser = null
 let context = null
@@ -73,8 +79,10 @@ const boxIp = (id) => docker(['inspect', '-f', '{{range .NetworkSettings.Network
 /** Una caja con red PROPIA (bridge), no la del host: así iptables corta solo lo suyo. */
 function bridgeBox (name, cmd = ['sleep', 'infinity']) {
   const id = `smoke-${name}-${Date.now().toString(36)}`
-  const r = docker(['run', '-d', '--rm', '--cap-add', 'NET_ADMIN', '-v', `${ROOT}:/eco:ro`,
-    '--tmpfs', '/data:exec,mode=0777', '-w', '/eco', '--name', id, IMAGE, ...cmd])
+  // Las raíces de certificados del host: la imagen slim no trae `ca-certificates`, y sin ellas
+  // cloudflared (Go) no verifica a api.trycloudflare.com y el túnel nunca se abre.
+  const r = docker(['run', '-d', '--rm', '--cap-add', 'NET_ADMIN', '-v', `${ROOT}:/eco:ro`, ...(AGENT_DIR ? ['-v', `${AGENT_DIR}:/agent:ro`] : []),
+    '-v', '/etc/ssl/certs:/etc/ssl/certs:ro', '--tmpfs', '/data:exec,mode=0777', '-w', '/eco', '--name', id, IMAGE, ...cmd])
   if (r.status !== 0) throw new Error(`could not create box ${name}: ${r.stderr}`)
   return {
     id,
@@ -142,7 +150,55 @@ async function startMailbox () {
   })
   const port = await freePort()
   await new Promise((resolve) => server.listen(port, '0.0.0.0', resolve))
-  return { url: `https://${hostIp}:${port}`, counts, close: () => server.close() }
+  return { url: `https://${hostIp}:${port}`, port, counts, cert: path.join(dir, 'c.pem'), key: path.join(dir, 'k.pem'), close: () => server.close() }
+}
+
+// ─── Cloudflare TURN, de mentira: la API generate-ice-servers, que da credenciales del coturn ──
+
+const CF_KEY_ID = 'cf-key-ladder'
+const CF_TOKEN = 'cf-token-ladder'
+async function cfIceServers (bodyText) {
+  const ttl = Number(JSON.parse(bodyText || '{}').ttl) || 600
+  const username = `${Math.floor(Date.now() / 1000) + ttl}:cf`
+  const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64')
+  // La forma de la respuesta real: una lista con el STUN y el TURN.
+  return { iceServers: [{ urls: [`stun:${turn.ip}:3478`] }, { urls: [`turn:${turn.ip}:3478?transport=udp`], username, credential }] }
+}
+/** El navegador la pide desde el iframe (se intercepta en el contexto); el agente, por https a esta. */
+async function startFakeCloudflare () {
+  const calls = { browser: 0, agent: 0, badAuth: 0 }
+  const server = https.createServer({ key: fs.readFileSync(mailbox.key), cert: fs.readFileSync(mailbox.cert) }, (req, res) => {
+    let body = ''
+    req.on('data', (c) => { body += c })
+    req.on('end', async () => {
+      const ok = req.method === 'POST' && req.url === `/v1/turn/keys/${CF_KEY_ID}/credentials/generate-ice-servers` && req.headers.authorization === `Bearer ${CF_TOKEN}`
+      log(`[cloudflare] agent ${req.method} ${req.url} ${ok ? 'ok' : 'REJECTED'}`)
+      if (!ok) { calls.badAuth++; res.writeHead(401).end(); return }
+      calls.agent++
+      res.writeHead(201, { 'Content-Type': 'application/json' }).end(JSON.stringify(await cfIceServers(body)))
+    })
+  })
+  const port = await freePort()
+  await new Promise((resolve) => server.listen(port, '0.0.0.0', resolve))
+  return { port, calls, close: () => server.close() }
+}
+
+// ─── un S3 de verdad (versitygw): comprueba la firma SigV4 y responde CORS como un bucket ────────
+
+const S3_BUCKET = 'ladder-s3'
+function startS3 () {
+  const dir = tmpDir('s3')
+  fs.mkdirSync(path.join(dir, 'gw', S3_BUCKET), { recursive: true })
+  fs.mkdirSync(path.join(dir, 'tls'))
+  fs.copyFileSync(mailbox.cert, path.join(dir, 'tls/c.pem')); fs.copyFileSync(mailbox.key, path.join(dir, 'tls/k.pem'))
+  spawnSync('chmod', ['-R', 'a+rwX', dir])
+  const id = `smoke-s3-${Date.now().toString(36)}`
+  const r = docker(['run', '-d', '--rm', '--name', id, '-v', `${dir}/gw:/gw`, '-v', `${dir}/tls:/tls:ro`, 'versity/versitygw:latest',
+    '--access', 'AKIDS3LADDER', '--secret', 's3-ladder-secret', '--cert', '/tls/c.pem', '--key', '/tls/k.pem',
+    '--cors-allow-origin', '*', '--port', ':7070', 'posix', '/gw'])
+  if (r.status !== 0) throw new Error('could not start versitygw: ' + r.stderr)
+  const objects = () => (fs.readdirSync(path.join(dir, 'gw', S3_BUCKET), { recursive: true }).filter((f) => fs.statSync(path.join(dir, 'gw', S3_BUCKET, f)).isFile()))
+  return { url: `https://${boxIp(id)}:7070`, objects, destroy: () => docker(['rm', '-f', id], { stdio: 'ignore' }) }
 }
 
 // ─── la PC: el agente de terminal en su caja ───────────────────────────────────────────────
@@ -194,6 +250,7 @@ const AGENT_ENV = { NODE_TLS_REJECT_UNAUTHORIZED: '0', SHELL: '/bin/sh', NODE_OP
 
 /** Lo que hace `dotrino-terminal send` / `inbox`: el socket local del agente. */
 async function ask (msg, type, ms = 30000) {
+  if (msg.type === 'own-send') log(`[smoke] own-send ${msg.text || ''} ${msg.path || ''}`)
   const r = await pc.box.run(`node /data/ask.mjs '${JSON.stringify(msg).replace(/'/g, "'\\''")}' ${type} ${ms}`)
   const line = r.stdout.trim().split('\n').pop()
   try { return JSON.parse(line) } catch { throw new Error(`ask ${type}: ${r.stdout} ${r.stderr}`) }
@@ -219,6 +276,12 @@ async function cutTo (rung) {
     rules.push(`iptables -A OUTPUT -p udp -d ${turn.ip} -j ACCEPT`, 'iptables -A OUTPUT -p udp --dport 53 -j ACCEPT', 'iptables -A OUTPUT -p udp -j DROP')
   } else if (rung === 'proxy') {
     rules.push('iptables -A OUTPUT -p udp --dport 53 -j ACCEPT', 'iptables -A OUTPUT -p udp -j DROP', `iptables -A OUTPUT -d ${turn.ip} -j DROP`)
+  } else if (rung === 'turn-tcp') {
+    // Una red que no deja salir UDP (muchas de empresa): sin UDP, y hacia el host solo los
+    // servicios (proxio, Cloudflare, buzones), para que tampoco salga un WebRTC directo por TCP.
+    rules.push('iptables -A OUTPUT -p udp --dport 53 -j ACCEPT', 'iptables -A OUTPUT -p udp -j DROP',
+      `iptables -A OUTPUT -p tcp -d ${hostIp} -m multiport --dports ${proxy.port},${cf.port},${mailbox.port} -j ACCEPT`,
+      `iptables -A OUTPUT -p tcp -d ${hostIp} -j DROP`)
   }
   const r = await pc.box.run(rules.join(' && '))
   assert.equal(r.status, 0, 'iptables: ' + r.stderr)
@@ -238,8 +301,9 @@ async function putInPc (name, data) {
 
 /** Abre el messenger. El hilo de un aparato sale en la lista cuando ya tiene mensajes: `select: false` solo entra. */
 async function openMessenger ({ select = true } = {}) {
-  if (page) await page.close().catch(() => {})
+  if (page) { log('[smoke] closing the messenger page'); await page.close().catch(() => {}) }
   page = await context.newPage()
+  log('[smoke] new messenger page')
   page.on('pageerror', (e) => log('[messenger PAGEERROR] ' + e.message))
   page.on('console', (m) => log('[messenger] ' + m.text().slice(0, 300)))
   await page.goto(web.messenger.url + '/', { waitUntil: 'domcontentloaded' })
@@ -276,6 +340,7 @@ async function arrivedInMessenger (mid, { text, data, timeoutMs = 60000 } = {}) 
 /** Lo que el agente dice de su conexión con el teléfono: camino y bytes por camino. */
 async function pcRouteToPhone () {
   const r = await ask({ type: 'net' }, 'net', 15000)
+  log('[net turn] ' + JSON.stringify((r.transports || []).map((t) => t.turn ?? null)))
   const peers = (r.transports || []).flatMap((t) => t.peers || []).filter((p) => p.pubkey === phonePub)
   log('[net→phone] ' + JSON.stringify(peers.map((p) => ({ token: p.token?.slice(0, 8), route: p.route, out: p.bytesOut, in: p.bytesIn }))))
   // Una entrada por conexión (token) y otra por pubkey (la cola): la que cuenta es la conexión
@@ -291,6 +356,8 @@ scenario('the PC (a terminal agent in its own box) and the browser join the same
   await pc.box.run('cat > /data/enroll.mjs', { input: ENROLL })
   await pc.box.run('cat > /data/ask.mjs', { input: ASK })
   await pc.box.run('cat > /data/rtc-trace.mjs', { input: RTC_TRACE })
+  const cfr = await pc.box.run(`echo '${hostIp} rtc.live.cloudflare.com' >> /etc/hosts && iptables -t nat -A OUTPUT -p tcp -d ${hostIp} --dport 443 -j DNAT --to-destination ${hostIp}:${cf.port}`)
+  assert.equal(cfr.status, 0, 'cloudflare redirect: ' + cfr.stderr)
   const qr = await vault.pair({ label: PC_LABEL })
   const out = []
   const p = pc.box.launch(`node /data/enroll.mjs '${JSON.stringify(qr).replace(/'/g, "'\\''")}'`, { env: AGENT_ENV, onLine: (l) => { out.push(l); log('[pc enroll] ' + l) } })
@@ -469,6 +536,137 @@ if (!ONLY.length || ONLY.includes('offline')) {
   })
 }
 
+// ─── cada forma de configurar el transporte del perfil, fuera de la red local ──────────────────
+//
+// Lo grande (>768 KB) sin camino directo sale por lo que el PERFIL tenga configurado en su cajón
+// `transport`. Una por una, y con archivos de varios tipos: no solo imágenes.
+
+const TRANSPORT_KEYS = ['TURN_PROVIDER', 'TURN_URLS', 'TURN_SECRET', 'TURN_KEY_ID', 'TURN_KEY_API_TOKEN',
+  'MAILBOX_BUCKET', 'MAILBOX_ENDPOINT', 'MAILBOX_REGION', 'MAILBOX_ACCESS_KEY_ID', 'MAILBOX_SECRET_ACCESS_KEY', 'MAILBOX_TTL_HOURS',
+  'TUNNEL_PROVIDER', 'NGROK_AUTHTOKEN']
+/** Deja el cajón `transport` con estas variables y nada más. */
+async function setTransport (vars) {
+  for (const k of TRANSPORT_KEYS) {
+    if (k in vars) await vault.setSecret('transport', k, vars[k], true)
+    else await vault.rmSecret('transport', k)
+  }
+}
+const s3Vars = () => ({ MAILBOX_BUCKET: S3_BUCKET, MAILBOX_ENDPOINT: s3.url, MAILBOX_ACCESS_KEY_ID: 'AKIDS3LADDER', MAILBOX_SECRET_ACCESS_KEY: 's3-ladder-secret' })
+
+const PROFILES = [
+  {
+    id: 'turn-tcp', what: 'coturn over TCP (a network that blocks UDP)', cut: 'turn-tcp', route: 'turn',
+    vars: () => ({ TURN_PROVIDER: 'coturn', TURN_URLS: `turn:${turn.ip}:3478?transport=tcp`, TURN_SECRET }),
+    down: { name: 'grabacion.mp4', mime: 'video/mp4', size: 4 * MB }, up: { name: 'informe.pdf', mime: 'application/pdf', size: 2 * MB }
+  },
+  {
+    id: 'turn-tls', what: 'coturn over TLS (turns:, port 5349)', cut: 'turn-tcp', route: 'turn',
+    vars: () => ({ TURN_PROVIDER: 'coturn', TURN_URLS: `turns:${turn.ip}:5349?transport=tcp`, TURN_SECRET }),
+    down: { name: 'copia.zip', mime: 'application/zip', size: 4 * MB }, up: { name: 'nota-de-voz.mp3', mime: 'audio/mpeg', size: 2 * MB }
+  },
+  {
+    id: 'cloudflare', what: 'Cloudflare TURN (the API that hands out credentials)', cut: 'turn', route: 'turn',
+    vars: () => ({ TURN_PROVIDER: 'cloudflare', TURN_KEY_ID: CF_KEY_ID, TURN_KEY_API_TOKEN: CF_TOKEN }),
+    down: { name: 'pelicula.mkv', mime: 'video/x-matroska', size: 4 * MB }, up: { name: 'datos.json', mime: 'application/json', size: 2 * MB },
+    check: () => { assert.ok(cf.calls.browser > 0, 'the browser asked Cloudflare'); assert.ok(cf.calls.agent > 0, 'the PC asked Cloudflare'); assert.equal(cf.calls.badAuth, 0, 'always with the key of the profile') }
+  },
+  {
+    id: 's3', what: 'a mailbox in an S3 that checks the signature (versitygw)', cut: 'proxy', route: 'proxy', mailbox: 's3',
+    vars: s3Vars,
+    down: { name: 'presentacion.pdf', mime: 'application/pdf', size: 3 * MB }, up: { name: 'audio.ogg', mime: 'audio/ogg', size: 2 * MB }
+  },
+  {
+    id: 'tunnel', what: "the PC's own ephemeral server behind a Cloudflare quick tunnel (needs internet)", cut: 'proxy', route: 'proxy', mailbox: 'tunnel', internet: true,
+    vars: () => ({ TUNNEL_PROVIDER: 'cloudflare', ...s3Vars() }),
+    down: { name: 'video-largo.webm', mime: 'video/webm', size: 3 * MB }, up: { name: 'hoja.zip', mime: 'application/zip', size: 2 * MB }
+  },
+  {
+    id: 'none', what: 'nothing configured: past 768 KB it says so, and text still goes', cut: 'proxy', route: 'proxy', fails: true,
+    vars: () => ({}),
+    down: { name: 'grande.bin', mime: 'application/octet-stream', size: 2 * MB }, up: { name: 'grande.pdf', mime: 'application/pdf', size: 2 * MB }
+  }
+].filter((p) => (!ONLY.length || ONLY.includes(p.id) || ONLY.includes('profiles')) && !(p.internet && process.argv.includes('--no-internet')))
+
+for (const P of PROFILES) {
+  const tag = `[${P.id}]`
+  scenario(`${tag} the profile transport is ${P.what}`, async () => {
+    await setTransport(P.vars())
+    await stopAgent()
+    await cutTo(P.cut)
+    await startAgent()
+    await openMessenger()
+    const r = await ask({ type: 'own-send', text: `hola ${P.id}` }, 'own-sent', 60000)
+    assert.equal(r.type, 'own-sent', JSON.stringify(r))
+    try {
+      await arrivedInMessenger(r.id, { text: `hola ${P.id}`, timeoutMs: 30000 })
+    } catch (e) {
+      const acked = (await ask({ type: 'own-acked', id: r.id }, 'own-acked')).by?.includes(phonePub)
+      const late = await page.locator(`[data-mid="${r.id}"]`).waitFor({ timeout: 90000 }).then(() => true, () => false)
+      await openMessenger()
+      const afterReload = await page.locator(`[data-mid="${r.id}"]`).count()
+      throw new Error(`the text did not show up in 30 s · sent=${JSON.stringify(r)} · acked=${acked} · shown within 90 s more=${late} · after a reload=${afterReload > 0}`)
+    }
+    await waitFor(async () => (await pcRouteToPhone())?.route === P.route || (P.route === 'proxy' && (await pcRouteToPhone())?.route === 'failed'), {
+      what: `the PC's route to settle on ${P.route}`, timeoutMs: 45000, every: 1000
+    }).catch(async (e) => { throw new Error(e.message + ' · now: ' + JSON.stringify(await pcRouteToPhone())) })
+  })
+
+  scenario(`${tag} PC → messenger: ${P.down.name} (${P.down.size / MB} MB) ${P.fails ? 'fails saying a direct path or a profile setting is needed' : 'arrives whole'}`, async () => {
+    const before = { fake: mailbox.counts.put, s3: s3.objects().length }
+    const data = bytes(P.down.size, seed++)
+    const file = await putInPc(P.down.name, data)
+    const r = await ask({ type: 'own-send', text: '', path: file }, 'own-sent', 240000)
+    if (P.fails) {
+      assert.equal(r.type, 'fail', 'it does not pretend it went: ' + JSON.stringify(r))
+      assert.equal(r.code, 'needs-direct-or-config', JSON.stringify(r))
+      return
+    }
+    assert.equal(r.type, 'own-sent', JSON.stringify(r))
+    await arrivedInMessenger(r.id, { data, timeoutMs: 240000 })
+    if (/^(video|audio)\//.test(P.down.mime)) {
+      const kind = P.down.mime.startsWith('video') ? 'msg-video' : 'msg-audio'
+      assert.ok(await page.locator(`[data-mid="${r.id}"] [data-testid="${kind}"]`).count(), `${P.down.name} shows as ${kind}`)
+    }
+    assert.equal(mailbox.counts.put, before.fake, 'the mailbox of the main ladder is not configured here')
+    if (P.mailbox === 's3') assert.ok(s3.objects().length > before.s3, 'it went through the S3 mailbox')
+    if (P.mailbox === 'tunnel') {
+      assert.equal(s3.objects().length, before.s3, 'the PC serves it itself: the S3 bucket is not used')
+      assert.ok(pc.output.some((l) => /trycloudflare\.com/.test(l)), 'the quick tunnel came up')
+    }
+    if (!P.mailbox) assert.equal(s3.objects().length, before.s3, 'with a TURN path no mailbox is used')
+  })
+
+  scenario(`${tag} messenger → PC: ${P.up.name} (${P.up.size / MB} MB) ${P.fails ? 'waits for a direct path' : 'lands whole'}`, async () => {
+    const before = s3.objects().length
+    const data = bytes(P.up.size, seed++)
+    await page.getByTestId('file-input').setInputFiles({ name: P.up.name, mimeType: P.up.mime, buffer: data })
+    if (P.fails) {
+      const w = page.locator('[data-testid="msg-out"]').filter({ hasText: P.up.name }).getByTestId('msg-waits')
+      await w.waitFor({ timeout: 60000 })
+      assert.equal(await w.getAttribute('data-waits'), 'direct')
+      return
+    }
+    const m = await waitFor(async () => {
+      const r = await ask({ type: 'own-inbox', since: '', waitMs: 3000 }, 'own-inbox', 10000)
+      return (r.list || []).find((x) => x.file?.name === P.up.name) || null
+    }, { what: `${P.up.name} in the PC inbox`, timeoutMs: 240000, every: 1500 })
+    assert.equal(m.file.size, data.length, 'size')
+    const h = await pc.box.run(`sha256sum '${m.file.path}'`)
+    assert.equal(h.stdout.split(' ')[0], sha(data), 'the bytes arrive whole')
+    if (P.mailbox) assert.ok(s3.objects().length > before, 'from the browser it goes through the S3 mailbox')
+    else assert.equal(s3.objects().length, before, 'with a TURN path no mailbox is used')
+  })
+
+  if (!P.fails && P.route !== 'proxy') {
+    scenario(`${tag} the bytes went over TURN`, async () => {
+      const p = await pcRouteToPhone()
+      assert.equal(p?.route, 'turn', JSON.stringify(p))
+      assert.ok(p.bytesOut.turn > sum(p.bytesOut) * 0.8, JSON.stringify(p.bytesOut))
+      P.check?.()
+    })
+  } else if (P.check) scenario(`${tag} checks`, async () => P.check())
+}
+
 // ─── arranque ───────────────────────────────────────────────────────────────────────────────
 
 process.on('unhandledRejection', (e) => log('[unhandled] ' + (e?.stack || e)))
@@ -489,9 +687,16 @@ async function main () {
   proxy = { ...p, url: `ws://${hostIp}:${p.port}` }
   vault = await startVault({ proxyUrl: proxy.url, log })
 
-  turn = bridgeBox('turn', ['turnserver', '-n', '--listening-port=3478', '--use-auth-secret', `--static-auth-secret=${TURN_SECRET}`,
-    '--realm=dotrino.test', '--no-tls', '--no-dtls', '--no-cli', '--fingerprint', '--log-file=stdout', ...(VERBOSE ? ['--verbose'] : [])])
   mailbox = await startMailbox()
+  turn = bridgeBox('turn')
+  // UDP y TCP en 3478, TLS en 5349 (con el mismo certificado autofirmado del buzón).
+  await turn.run('cat > /data/c.pem', { input: fs.readFileSync(mailbox.cert) })
+  await turn.run('cat > /data/k.pem', { input: fs.readFileSync(mailbox.key) })
+  turn.proc = turn.launch(['turnserver', '-n', '--listening-port=3478', '--tls-listening-port=5349', '--use-auth-secret', `--static-auth-secret=${TURN_SECRET}`,
+    '--realm=dotrino.test', '--cert=/data/c.pem', '--pkey=/data/k.pem', '--no-dtls', '--no-cli', '--fingerprint', '--log-file=stdout', ...(VERBOSE ? ['--verbose'] : [])].join(' '),
+  { onLine: (l) => log('[turn] ' + l) })
+  cf = await startFakeCloudflare()
+  s3 = startS3()
   await vault.setSecret('transport', 'TURN_PROVIDER', 'coturn', true)
   await vault.setSecret('transport', 'TURN_URLS', `turn:${turn.ip}:3478`, true)
   await vault.setSecret('transport', 'TURN_SECRET', TURN_SECRET, true)
@@ -515,12 +720,24 @@ async function main () {
   web.messenger = await serveStatic(out, { spa: true })
 
   const { chromium } = await import('playwright')
-  browser = await chromium.launch({ headless: !process.argv.includes('--headed') })
+  // `--ignore-certificate-errors`: el TURN por TLS (turns:) del banco lleva un certificado
+  // autofirmado, y Chromium lo comprueba fuera de `ignoreHTTPSErrors` (que solo cubre las páginas).
+  browser = await chromium.launch({ headless: !process.argv.includes('--headed'), args: ['--ignore-certificate-errors'] })
   context = await browser.newContext({ locale: 'es-ES', ignoreHTTPSErrors: true, acceptDownloads: true, viewport: { width: 1280, height: 900 } })
   await context.addInitScript((u) => {
     for (const id of ['profile', 'token', 'add', 'share', 'contacts', 'compose']) { try { localStorage.setItem(`messenger.tutorial:seen:${id}`, '1') } catch (_) {} }
     try { if (location.port && !localStorage.getItem('messenger_proxy_url')) localStorage.setItem('messenger_proxy_url', u) } catch (_) {}
   }, proxy.url)
+  await context.route('https://rtc.live.cloudflare.com/**', async (r) => {
+    const req = r.request()
+    const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type', 'Access-Control-Allow-Methods': 'POST' }
+    if (req.method() === 'OPTIONS') return r.fulfill({ status: 204, headers: cors })
+    const ok = new URL(req.url()).pathname === `/v1/turn/keys/${CF_KEY_ID}/credentials/generate-ice-servers` && req.headers().authorization === `Bearer ${CF_TOKEN}`
+    log(`[cloudflare] browser ${req.method()} ${req.url()} ${ok ? 'ok' : 'REJECTED'}`)
+    if (!ok) { cf.calls.badAuth++; return r.fulfill({ status: 401, headers: cors }) }
+    cf.calls.browser++
+    return r.fulfill({ status: 201, headers: cors, contentType: 'application/json', body: JSON.stringify(await cfIceServers(req.postData())) })
+  })
   // Lo que hace WebRTC en el navegador, a la consola (se ve con --verbose): sin esto, un canal
   // que no abre no deja rastro en ningún lado.
   await context.addInitScript(() => {
@@ -553,6 +770,8 @@ async function cleanup () {
   try { await context?.close(); await browser?.close() } catch (_) {}
   try { pc.box?.destroy() } catch (_) {}
   try { turn?.destroy() } catch (_) {}
+  try { s3?.destroy() } catch (_) {}
+  try { cf?.close() } catch (_) {}
   try { mailbox?.close() } catch (_) {}
   await teardown()
 }

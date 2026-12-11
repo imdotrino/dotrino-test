@@ -225,6 +225,12 @@ de la release y `@dotrino/terminal-agent` de npm), que es lo que tiene quien se 
   (Xvfb). Comprueba que el cliente ve la otra máquina, que la app abre y pinta el panel, y que
   sin enlazar dice por qué. Deja capturas en `--out`. La imagen se construye una vez:
 
+  Los paquetes `@dotrino/*` no están en npmjs: salen del registro de Dotrino. Díselo a npm una vez por máquina:
+
+  ```bash
+  npm config set @dotrino:registry https://dotrino-deps.s3.amazonaws.com/npm/
+  ```
+
   ```bash
   podman build -t dotrino-terminal-rpm - <<'EOF'
   FROM registry.fedoraproject.org/fedora:latest

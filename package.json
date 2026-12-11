@@ -49,6 +49,7 @@
     "smoke:native-app": "node smoke/native-app.mjs",
     "smoke:native-messenger": "node smoke/native-messenger.mjs",
     "smoke:expenses-mail": "node smoke/expenses-mail.mjs",
+    "smoke:whatsapp": "node smoke/whatsapp.mjs",
     "smoke:own-messages": "node smoke/own-messages.mjs",
     "smoke:messenger-ladder": "node smoke/messenger-ladder.mjs"
   },
